@@ -55,6 +55,81 @@ data class SmsMessage(
     val userAction: SmsUserAction = SmsUserAction.PENDING
 )
 
+/**
+ * Persisted spend ledger (Expenses tab). Written once per distinct bank message at
+ * ingest time, so the overview reads amounts and dates from here instead of re-parsing
+ * SMS text on every open. Rows are never deleted by the retention sweep; only
+ * "Reset Local Data" clears them.
+ */
+@Entity(tableName = "spend_records")
+data class SpendRecord(
+    /** Deterministic hash of sender+timestamp+body: a re-scan cannot double count. */
+    @PrimaryKey val id: String,
+    val sender: String,
+    val receivedAtEpoch: Long,
+    /** Local calendar day of the debit — the date shown in the day list. */
+    val occurredOnEpochDay: Long,
+    val amountMinor: Long,
+    /** TxnKind name: SPEND or REFUND. */
+    val kind: String,
+    val merchant: String?,
+    /** SpendCategory name. */
+    val category: String
+)
+
+/**
+ * Order tracking (Orders tab). One row per order SMS thread point: a shipped notice and
+ * its later delivered notice merge into the same row when they share an order id or AWB.
+ * `deliveredAtEpoch == null` means the order is still open ("to be delivered"), whether
+ * or not the SMS mentioned a delivery date.
+ */
+@Entity(tableName = "order_records")
+data class OrderRecord(
+    /** Deterministic key: "awb:…", "ord:…" or "m:merchant|timestamp". */
+    @PrimaryKey val id: String,
+    val merchant: String,
+    val itemSummary: String?,
+    val amountMinor: Long?,
+    val orderNumber: String?,
+    val awb: String?,
+    val trackingUrl: String?,
+    /** [com.afec.app.domain.OrderStatus] name. */
+    val status: String,
+    val orderedAtEpoch: Long,
+    /** Start-of-day expected delivery, only when the SMS stated one. */
+    val expectedDeliveryEpoch: Long? = null,
+    /** Set when the courier SMS says delivered, or when the user marks it delivered. */
+    val deliveredAtEpoch: Long? = null,
+    val sender: String
+)
+
+/**
+ * Alerts tab: one row per app the user chose to follow. The notification listener ignores
+ * every other package, so nothing outside this list is ever stored.
+ */
+@Entity(tableName = "watched_apps")
+data class WatchedApp(
+    @PrimaryKey val packageName: String,
+    val label: String,
+    val addedAtEpoch: Long = System.currentTimeMillis()
+)
+
+/**
+ * One entry in the Alerts feed. Text is normalised and capped on the way in (see
+ * [com.afec.app.domain.AppAlerts]); only the newest [com.afec.app.domain.AppAlerts.FEED_LIMIT]
+ * rows are kept, so the feed never needs a timed purge.
+ */
+@Entity(tableName = "app_notifications")
+data class AppNotificationRecord(
+    /** Deterministic hash of package + post time + text: a re-post cannot duplicate a row. */
+    @PrimaryKey val id: String,
+    val packageName: String,
+    val appLabel: String,
+    val title: String,
+    val text: String? = null,
+    val postedAtEpoch: Long
+)
+
 @Entity(tableName = "notification_preferences")
 data class NotificationPreference(
     @PrimaryKey val id: String = SINGLETON_ID,
@@ -62,7 +137,10 @@ data class NotificationPreference(
     val alert7Days: Boolean = true,
     val alert3Days: Boolean = true,
     val alertDayOf: Boolean = true,
-    val customOffsets: List<Int> = emptyList()           // e.g. [21, 45]
+    val customOffsets: List<Int> = emptyList(),          // e.g. [21, 45]
+    /** Leave Blinkit/Zepto/Instamart-style quick-commerce orders out of the Orders tab. */
+    @androidx.room.ColumnInfo(defaultValue = "1")
+    val skipQuickCommerceOrders: Boolean = true
 ) {
     /** All enabled global offsets, descending. Day-of is offset 0. */
     fun enabledOffsets(): List<Int> = buildList {

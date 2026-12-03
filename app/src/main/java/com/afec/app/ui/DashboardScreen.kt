@@ -20,8 +20,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,7 +42,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -51,13 +53,9 @@ import com.afec.app.data.InstrumentStatus
 import com.afec.app.data.InstrumentType
 import com.afec.app.data.TrackedInstrument
 import com.afec.app.domain.DateMath
+import com.afec.app.domain.FinishedItems
 import com.afec.app.domain.UrgencyTier
 import com.afec.app.domain.urgencyTier
-import com.afec.app.ui.theme.HeroGradientEnd
-import com.afec.app.ui.theme.HeroGradientStart
-import com.afec.app.ui.theme.HeroStatApproaching
-import com.afec.app.ui.theme.HeroStatComfortable
-import com.afec.app.ui.theme.HeroStatUrgent
 
 private enum class SortMode(val label: String) {
     DATE("By date"),
@@ -76,8 +74,9 @@ private enum class SortMode(val label: String) {
 fun DashboardScreen(
     instruments: List<TrackedInstrument>,
     manualOnlyMode: Boolean,
+    queueCount: Int,
+    onOpenQueue: () -> Unit,
     onAdd: () -> Unit,
-    onOpenSettings: () -> Unit,
     onItemClick: (TrackedInstrument) -> Unit,
     onRestore: (TrackedInstrument) -> Unit,
     onDeleteForever: (TrackedInstrument) -> Unit
@@ -93,8 +92,14 @@ fun DashboardScreen(
     val active = visible.filter {
         it.status == InstrumentStatus.ACTIVE || it.status == InstrumentStatus.OVERDUE
     }.sortedBy { it.maturityDateEpoch }
-    val completed = visible.filter { it.status == InstrumentStatus.COMPLETED }
+    // A completed item leaves the dashboard 10 days after its maturity date. The row is
+    // kept in the database (history, exports, no rescan resurrection) — only the view
+    // stops showing it, so this filter is the whole feature.
+    val now = System.currentTimeMillis()
+    val finished = visible.filter { it.status == InstrumentStatus.COMPLETED }
         .sortedByDescending { it.maturityDateEpoch }
+    val completed = finished.filterNot { FinishedItems.isHidden(it.maturityDateEpoch, now) }
+    val hiddenFinished = finished.size - completed.size
     val archived = visible.filter { it.status == InstrumentStatus.DISMISSED }
         .sortedByDescending { it.deletedAtEpoch ?: 0L }
     val shown = when (sort) {
@@ -112,11 +117,11 @@ fun DashboardScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            DashboardHeader(
-                active = active,
-                completed = completed,
-                onOpenSettings = onOpenSettings
-            )
+            DashboardHeader(queueCount = queueCount, onOpenQueue = onOpenQueue)
+        }
+
+        if (active.isNotEmpty() || completed.isNotEmpty()) {
+            item { SummaryCard(active = active, completed = completed) }
         }
 
         if (nearest != null) {
@@ -219,6 +224,10 @@ fun DashboardScreen(
             }
         }
 
+        if (hiddenFinished > 0) {
+            item(key = "finished-hidden") { HiddenFinishedNote(hiddenFinished) }
+        }
+
         if (archived.isNotEmpty()) {
             item {
                 SectionHeader(
@@ -278,91 +287,84 @@ private fun SectionHeader(
     }
 }
 
-/** Dashboard header: gradient hero + summary stats row + settings icon. */
+/**
+ * Top bar: a large title with the Inbox action in the trailing corner.
+ *
+ * The bar carries navigation only — no counts, no settings. Numbers belong to the
+ * content below it (see [SummaryCard]), so the header stays a toolbar.
+ */
 @Composable
-private fun DashboardHeader(
+private fun DashboardHeader(queueCount: Int, onOpenQueue: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "Overview",
+            style = MaterialTheme.typography.headlineLarge,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onBackground,
+            modifier = Modifier.weight(1f)
+        )
+        InboxButton(queueCount = queueCount, onOpen = onOpenQueue)
+    }
+}
+
+/** Portfolio summary: the four counts as a content card, not header chrome. */
+@Composable
+private fun SummaryCard(
     active: List<TrackedInstrument>,
-    completed: List<TrackedInstrument>,
-    onOpenSettings: () -> Unit
+    completed: List<TrackedInstrument>
 ) {
+    val urgent = active.count {
+        urgencyTier(DateMath.daysLeft(it.maturityDateEpoch)) in
+            listOf(UrgencyTier.OVERDUE, UrgencyTier.URGENT)
+    }
+    val approaching = active.count {
+        urgencyTier(DateMath.daysLeft(it.maturityDateEpoch)) == UrgencyTier.APPROACHING
+    }
+    val comfortable = active.count {
+        urgencyTier(DateMath.daysLeft(it.maturityDateEpoch)) == UrgencyTier.COMFORTABLE
+    }
     Card(
         shape = MaterialTheme.shapes.extraLarge,
-        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
-        Box(
+        Row(
             Modifier
                 .fillMaxWidth()
-                .background(
-                    Brush.horizontalGradient(
-                        colors = listOf(HeroGradientStart, HeroGradientEnd)
-                    )
-                )
-                .padding(20.dp)
+                .padding(vertical = 16.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly
         ) {
-            Column {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Dues",
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = Color.White
-                        )
-                        Text(
-                            "Every maturity, in one place",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color.White.copy(alpha = 0.9f)
-                        )
-                    }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(
-                            Icons.Default.Settings,
-                            contentDescription = "Open settings",
-                            tint = Color.White
-                        )
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    SummaryStat(
-                        label = "Total",
-                        spoken = "instruments tracked",
-                        value = active.size + completed.size,
-                        color = Color.White
-                    )
-                    SummaryStat(
-                        label = "≤7d",
-                        spoken = "urgent, due within 7 days",
-                        value = active.count {
-                            urgencyTier(DateMath.daysLeft(it.maturityDateEpoch)) in
-                                listOf(UrgencyTier.OVERDUE, UrgencyTier.URGENT)
-                        },
-                        color = HeroStatUrgent
-                    )
-                    SummaryStat(
-                        label = "8–30d",
-                        spoken = "approaching, 8 to 30 days",
-                        value = active.count {
-                            urgencyTier(DateMath.daysLeft(it.maturityDateEpoch)) ==
-                                UrgencyTier.APPROACHING
-                        },
-                        color = HeroStatApproaching
-                    )
-                    SummaryStat(
-                        label = "31d+",
-                        spoken = "comfortable, more than 31 days",
-                        value = active.count {
-                            urgencyTier(DateMath.daysLeft(it.maturityDateEpoch)) ==
-                                UrgencyTier.COMFORTABLE
-                        },
-                        color = HeroStatComfortable
-                    )
-                }
-            }
+            SummaryStat(
+                label = "Total",
+                spoken = "instruments tracked",
+                value = active.size + completed.size,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            SummaryStat(
+                label = "≤7d",
+                spoken = "urgent, due within 7 days",
+                value = urgent,
+                color = tierColor(UrgencyTier.URGENT)
+            )
+            SummaryStat(
+                label = "8–30d",
+                spoken = "approaching, 8 to 30 days",
+                value = approaching,
+                color = tierColor(UrgencyTier.APPROACHING)
+            )
+            SummaryStat(
+                label = "31d+",
+                spoken = "comfortable, more than 31 days",
+                value = comfortable,
+                color = tierColor(UrgencyTier.COMFORTABLE)
+            )
         }
     }
 }
@@ -377,19 +379,65 @@ private fun SummaryStat(label: String, spoken: String, value: Int, color: Color)
     ) {
         Text(
             "$value",
-            style = MaterialTheme.typography.headlineMedium,
+            style = MaterialTheme.typography.headlineSmall,
             color = color,
             fontWeight = FontWeight.Bold,
             maxLines = 1
         )
         Text(
             label,
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.9f),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
             maxLines = 1
         )
     }
+}
+
+/** Inbox (capture queue) in the top-right corner, with the number waiting. */
+@Composable
+private fun InboxButton(queueCount: Int, onOpen: () -> Unit) {
+    IconButton(
+        onClick = onOpen,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primaryContainer)
+    ) {
+        BadgedBox(
+            badge = {
+                if (queueCount > 0) {
+                    Badge(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ) {
+                        Text(if (queueCount > 99) "99+" else "$queueCount")
+                    }
+                }
+            }
+        ) {
+            Icon(
+                Icons.Default.Inbox,
+                contentDescription = if (queueCount > 0) {
+                    "Inbox, $queueCount waiting"
+                } else {
+                    "Inbox"
+                },
+                tint = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+        }
+    }
+}
+
+/** Muted footer: says where finished cards went, so nothing looks lost. */
+@Composable
+private fun HiddenFinishedNote(count: Int) {
+    Text(
+        if (count == 1) "1 finished item hidden · removed after 90 days"
+        else "$count finished items hidden · removed after 90 days",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 2.dp, top = 2.dp)
+    )
 }
 
 @Composable

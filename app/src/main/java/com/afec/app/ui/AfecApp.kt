@@ -15,7 +15,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.LocalShipping
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
@@ -49,7 +50,7 @@ import com.afec.app.export.CsvExporter
 import com.afec.app.export.PdfExporter
 import com.afec.app.ui.theme.AfecTheme
 
-private enum class Tab { DASHBOARD, EXPENSES, QUEUE, SETTINGS }
+private enum class Tab { DASHBOARD, ORDERS, ALERTS, EXPENSES, QUEUE, SETTINGS }
 private sealed interface SheetState {
     data object New : SheetState
     data class Edit(val item: TrackedInstrument) : SheetState
@@ -82,6 +83,10 @@ fun AfecApp(
     val preferences by viewModel.preferences.collectAsState()
     val message by viewModel.message.collectAsState()
     val expenses by viewModel.expenses.collectAsState()
+    val orders by viewModel.orders.collectAsState()
+    val watchedApps by viewModel.watchedApps.collectAsState()
+    val appNotifications by viewModel.appNotifications.collectAsState()
+    val unseenAlerts by viewModel.unseenAlerts.collectAsState()
 
     var tab by remember { mutableStateOf(if (openQueueInitially) Tab.QUEUE else Tab.DASHBOARD) }
     var selectedId by remember { mutableStateOf(initialInstrumentId) }
@@ -136,6 +141,8 @@ fun AfecApp(
     }
     LaunchedEffect(tab) {
         if (tab == Tab.EXPENSES) viewModel.loadExpenses()
+        if (tab == Tab.ORDERS) viewModel.loadOrders()
+        if (tab == Tab.ALERTS) viewModel.markAlertsSeen()
     }
     LaunchedEffect(initialInstrumentId) {
         if (!firstLinkHandled && initialInstrumentId != null) {
@@ -170,7 +177,15 @@ fun AfecApp(
                                 selected = tab == Tab.DASHBOARD,
                                 onClick = { tab = Tab.DASHBOARD },
                                 icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                                label = { Text("Dashboard") }
+                                label = { Text("Overview") }
+                            )
+                            NavigationBarItem(
+                                selected = tab == Tab.ORDERS,
+                                onClick = { tab = Tab.ORDERS },
+                                icon = {
+                                    Icon(Icons.Default.LocalShipping, contentDescription = null)
+                                },
+                                label = { Text("Orders") }
                             )
                             NavigationBarItem(
                                 selected = tab == Tab.EXPENSES,
@@ -179,21 +194,26 @@ fun AfecApp(
                                 label = { Text("Expenses") }
                             )
                             NavigationBarItem(
-                                selected = tab == Tab.QUEUE,
-                                onClick = { tab = Tab.QUEUE },
+                                selected = tab == Tab.ALERTS,
+                                onClick = { tab = Tab.ALERTS },
                                 icon = {
                                     BadgedBox(badge = {
-                                        if (queue.isNotEmpty()) {
+                                        if (unseenAlerts > 0) {
                                             Badge {
                                                 Text(
-                                                    if (queue.size > 99) "99+"
-                                                    else "${queue.size}"
+                                                    if (unseenAlerts > 99) "99+"
+                                                    else "$unseenAlerts"
                                                 )
                                             }
                                         }
-                                    }) { Icon(Icons.Default.Inbox, contentDescription = null) }
+                                    }) {
+                                        Icon(
+                                            Icons.Default.Notifications,
+                                            contentDescription = null
+                                        )
+                                    }
                                 },
-                                label = { Text("Inbox") }
+                                label = { Text("Alerts") }
                             )
                             NavigationBarItem(
                                 selected = tab == Tab.SETTINGS,
@@ -229,14 +249,34 @@ fun AfecApp(
                         tab == Tab.DASHBOARD -> DashboardScreen(
                             instruments = instruments,
                             manualOnlyMode = !hasSmsPermission,
+                            queueCount = queue.size,
+                            onOpenQueue = { tab = Tab.QUEUE },
                             onAdd = { sheet = SheetState.New },
-                            onOpenSettings = { tab = Tab.SETTINGS },
                             onItemClick = { selectedId = it.id },
                             onRestore = { viewModel.restore(it) },
                             onDeleteForever = { viewModel.deleteForever(it) }
                         )
+                        tab == Tab.ORDERS -> OrdersScreen(
+                            orders = orders,
+                            hasSmsPermission = hasSmsPermission,
+                            skipQuickCommerce = preferences.skipQuickCommerceOrders,
+                            onMarkDelivered = { viewModel.markOrderDelivered(it) },
+                            onRescanSms = { viewModel.rescanSms() }
+                        )
+                        tab == Tab.ALERTS -> AlertsScreen(
+                            watchedApps = watchedApps,
+                            notifications = appNotifications,
+                            onSetWatched = { pkg, label, follow ->
+                                viewModel.setAppWatched(pkg, label, follow)
+                            },
+                            onClearNotifications = { viewModel.clearAppNotifications() }
+                        )
                         tab == Tab.EXPENSES -> ExpenseScreen(
                             state = expenses,
+                            hasSmsPermission = hasSmsPermission,
+                            onRescanSms = { viewModel.rescanSms() },
+                            onOpenMonth = { viewModel.openExpenseMonth(it) },
+                            onCloseMonth = { viewModel.closeExpenseMonth() },
                             onEnableSms = {
                                 val intent = Intent(
                                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,

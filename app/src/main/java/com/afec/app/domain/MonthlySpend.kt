@@ -1,5 +1,6 @@
 package com.afec.app.domain
 
+import java.time.LocalDate
 import java.time.YearMonth
 
 data class CategoryTotal(
@@ -14,6 +15,20 @@ data class MonthlyTotal(
     val transactionCount: Int,
     val refundedMinor: Long = 0L,
     val refundCount: Int = 0
+)
+
+/** One row of the month list: gross spend, refunds not netted. */
+data class MonthSummary(
+    val month: YearMonth,
+    val spentMinor: Long,
+    val count: Int
+)
+
+/** One card of the day list. Refunds are deliberately not part of the day view. */
+data class DaySummary(
+    val date: LocalDate,
+    val spentMinor: Long,
+    val spends: List<Spend>
 )
 
 /**
@@ -45,6 +60,39 @@ object MonthlySpend {
             refundCount = refundEntries.size
         )
     }
+
+    /**
+     * Months with at least one spend, newest first. Money-out only: these are the
+     * per-month figures shown before the user opens a month.
+     */
+    fun summarizeMonths(spends: List<Spend>): List<MonthSummary> = spends
+        .distinct()
+        .filter { it.kind == TxnKind.SPEND }
+        .groupBy { YearMonth.from(it.occurredOn) }
+        .map { (month, list) ->
+            MonthSummary(month, list.sumOf { it.amountMinor }, list.size)
+        }
+        .sortedByDescending { it.month }
+
+    /**
+     * Days of one month, newest first, each with its spends largest-first.
+     * Refunds are skipped on purpose: the day view answers "what did I spend that day".
+     */
+    fun summarizeDays(spends: List<Spend>, month: YearMonth): List<DaySummary> = spends
+        .distinct()
+        .filter { it.kind == TxnKind.SPEND && YearMonth.from(it.occurredOn) == month }
+        .groupBy { it.occurredOn }
+        .map { (date, list) ->
+            DaySummary(
+                date = date,
+                spentMinor = list.sumOf { it.amountMinor },
+                spends = list.sortedWith(
+                    compareByDescending<Spend> { it.amountMinor }
+                        .thenBy { it.category.ordinal }
+                )
+            )
+        }
+        .sortedByDescending { it.date }
 
     /** Top 4 categories keep their own bar; the remainder merges into a single OTHER bar. */
     private fun topCategories(entries: List<Spend>): List<CategoryTotal> {

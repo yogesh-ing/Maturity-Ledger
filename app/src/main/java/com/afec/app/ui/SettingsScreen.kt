@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Storage
@@ -272,6 +273,40 @@ fun SettingsScreen(
                         ),
                         modifier = Modifier.heightIn(min = ButtonMinHeight)
                     ) { Text("Fix it") }
+                }
+            }
+        }
+
+        Card(
+            shape = MaterialTheme.shapes.large,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer
+            ),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        ) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsSectionHeader(Icons.Default.LocalShipping, "Orders")
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Skip quick-commerce orders", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Leave Blinkit, Zepto, Instamart and similar order SMS out " +
+                                "of the Orders tab.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = preferences.skipQuickCommerceOrders,
+                        onCheckedChange = {
+                            onSavePreferences(preferences.copy(skipQuickCommerceOrders = it))
+                        }
+                    )
                 }
             }
         }

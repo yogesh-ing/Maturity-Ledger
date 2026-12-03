@@ -3,10 +3,12 @@ package com.afec.app.sms
 import android.content.Context
 import android.provider.Telephony
 import com.afec.app.data.AfecRepository
+import com.afec.app.domain.SmsIngestPolicy
 
 /**
  * Onboarding step 4 (PRD §04): after READ_SMS is granted, scan the last 90 days
- * of the SMS inbox for existing instruments. Requires READ_SMS at call time.
+ * of the SMS inbox once and store everything either tab can use — maturity notices
+ * for Dues, debits/refunds for Expenses (see [SmsIngestPolicy]). Requires READ_SMS.
  */
 object HistoricalSmsScanner {
     suspend fun scanLast90Days(context: Context): Int {
@@ -30,8 +32,9 @@ object HistoricalSmsScanner {
                 val sender = if (addr >= 0) it.getString(addr) ?: continue else continue
                 val body = if (bodyIdx >= 0) it.getString(bodyIdx) ?: continue else continue
                 val date = if (dateIdx >= 0) it.getLong(dateIdx) else System.currentTimeMillis()
-                // Cheap pre-filter mirrors FR-01 keywords; full scoring happens in ingest.
-                if (com.afec.app.domain.SmsParser.KEYWORDS.any { k -> body.contains(k, true) }) {
+                // One pull, two consumers: keep a row if Dues or Expenses can use it.
+                // Full parse, scoring and routing still happen once inside ingestSms.
+                if (SmsIngestPolicy.shouldIngest(sender, body, date)) {
                     repo.ingestSms(sender, body, date)
                     ingested++
                 }

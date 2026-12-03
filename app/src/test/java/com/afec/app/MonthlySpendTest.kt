@@ -91,4 +91,62 @@ class MonthlySpendTest {
         assertEquals(0, total.transactionCount)
         assertTrue(total.categoryTotals.isEmpty())
     }
+
+    // — Month list ————————————————————————————
+
+    @Test
+    fun `months are newest first and skip refunds`() {
+        val spends = listOf(
+            Spend(100_000L, TxnKind.SPEND, LocalDate.of(2025, 10, 5), "A", SpendCategory.FOOD),
+            Spend(50_000L, TxnKind.SPEND, LocalDate.of(2025, 11, 9), "B", SpendCategory.CASH),
+            Spend(25_000L, TxnKind.SPEND, LocalDate.of(2025, 11, 2), "C", SpendCategory.CASH),
+            Spend(30_000L, TxnKind.REFUND, LocalDate.of(2025, 11, 12), "D", SpendCategory.SHOPPING)
+        )
+        val months = MonthlySpend.summarizeMonths(spends)
+        assertEquals(2, months.size)
+        assertEquals(YearMonth.of(2025, 11), months[0].month)
+        assertEquals(75_000L, months[0].spentMinor)
+        assertEquals(2, months[0].count)
+        assertEquals(YearMonth.of(2025, 10), months[1].month)
+        assertEquals(100_000L, months[1].spentMinor)
+    }
+
+    @Test
+    fun `re-scanned duplicates count once in the month list`() {
+        val s = Spend(10_000L, TxnKind.SPEND, LocalDate.of(2025, 11, 5), "A", SpendCategory.FOOD)
+        val months = MonthlySpend.summarizeMonths(listOf(s, s.copy()))
+        assertEquals(1, months.size)
+        assertEquals(10_000L, months[0].spentMinor)
+        assertEquals(1, months[0].count)
+    }
+
+    // — Day list —————————————————————————————
+
+    @Test
+    fun `days are newest first with refunds skipped`() {
+        val spends = listOf(
+            Spend(10_000L, TxnKind.SPEND, LocalDate.of(2025, 11, 3), "A", SpendCategory.FOOD),
+            Spend(20_000L, TxnKind.SPEND, LocalDate.of(2025, 11, 9), "B", SpendCategory.CASH),
+            Spend(5_000L, TxnKind.SPEND, LocalDate.of(2025, 11, 9), "C", SpendCategory.CASH),
+            Spend(7_000L, TxnKind.REFUND, LocalDate.of(2025, 11, 9), "D", SpendCategory.CASH),
+            Spend(9_000L, TxnKind.SPEND, LocalDate.of(2025, 12, 1), "E", SpendCategory.CASH)
+        )
+        val days = MonthlySpend.summarizeDays(spends, month)
+        assertEquals(2, days.size)
+        assertEquals(LocalDate.of(2025, 11, 9), days[0].date)
+        assertEquals(25_000L, days[0].spentMinor)
+        assertEquals(2, days[0].spends.size)
+        assertEquals(20_000L, days[0].spends.first().amountMinor)
+        assertEquals(LocalDate.of(2025, 11, 3), days[1].date)
+        assertEquals(10_000L, days[1].spentMinor)
+    }
+
+    @Test
+    fun `month with only refunds has no days`() {
+        val spends = listOf(
+            Spend(20_000L, TxnKind.REFUND, LocalDate.of(2025, 11, 2), "A", SpendCategory.FOOD)
+        )
+        assertTrue(MonthlySpend.summarizeDays(spends, month).isEmpty())
+        assertTrue(MonthlySpend.summarizeMonths(spends).isEmpty())
+    }
 }

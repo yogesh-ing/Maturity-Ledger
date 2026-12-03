@@ -8,6 +8,17 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!--
+        Alerts tab: the app picker lists launchable apps. Package visibility on Android 11+
+        requires this narrow <queries> declaration instead of QUERY_ALL_PACKAGES.
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".AfecApplication"
         android:allowBackup="false"
@@ -26,6 +37,20 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+            Alerts tab: reads other apps' notifications after the user grants notification
+            access. Only followed packages are stored, and the app has no internet permission.
+        -->
+        <service
+            android:name=".notify.AppNotificationListener"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <!-- SMS ingestion (PRD §07): lightweight receiver enqueues WorkManager job -->
         <receiver

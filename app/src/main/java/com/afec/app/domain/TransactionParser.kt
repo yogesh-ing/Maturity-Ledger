@@ -20,43 +20,65 @@ data class Spend(
 /**
  * Read-only, debit-only SMS expense parser (docs/expense_tracking_v2.md §7).
  *
- * Returns null for: balance figures, income, credit-card bill payments, intents,
+ * Returns null for: promotional senders, balance/limit figures, loan and offer adverts,
+ * statements and minimum-due reminders, income, credit-card bill payments, intents,
  * failures, OTPs, non-INR amounts and anything unparseable. Never throws.
  *
- * Deliberately independent of SmsParser: that one drives maturity tracking and
- * takes the *first* amount token, which on a debit SMS is usually the balance.
+ * The bar for "this is a spend" is a *debit verb sitting next to the amount*. A payment
+ * rail word ("card", "upi", "emi") is not evidence that money left the account — every
+ * bank marketing SMS mentions the card and quotes a rupee figure.
  */
 object TransactionParser {
 
     private val currency = Regex("""(?i)(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)""")
 
-    /** Any amount whose 30-char prefix names a balance is a balance, not a spend. */
+    /** Balance, limit and due figures sit next to the amount but are never the amount moved. */
     private val balanceTokens = listOf(
         "avl bal", "avail bal", "available balance", "bal:", "total bal",
         "closing bal", "opening bal", "current bal", "current balance",
-        "balance is", "balance of"
+        "balance is", "balance of",
+        "avl limit", "avail limit", "available limit", "credit limit", "limit:",
+        "avl lmt", "avail lmt", "lmt inr", "available credit",
+        "outstanding", "total due", "due inr", "due amt", "due amount"
+    )
+
+    /** An outflow actually happened. Used to decide direction *and* to anchor the amount. */
+    private val debitVerbs = listOf(
+        "spent", "spend", "debited", "debit of", "paid", "withdrawn",
+        "purchase", "charged", "used at", "used for", "deducted", "transferred to"
     )
 
     private val refundKeywords = listOf("refund", "reversed", "reversal", "chargeback")
 
-    private val spendKeywords = listOf(
-        "spent", "spend", "debited", "debit", "paid", "withdrawn", "purchase",
-        "charged", "upi", "imps", "neft", "rtgs", "atm", "card", "mandate", "emi"
-    )
-
-    private val incomeKeywords = listOf(
+    /** Money moving the other way: salary, transfers in, bill payments, reversals. */
+    private val inflowKeywords = listOf(
         "salary", "interest credited", "deposit", "transfer in", "cashback",
-        "cheque", "amount credited", "credited to your", "received from"
+        "cheque", "amount credited", "credited to your", "received from",
+        "credited:", "has been credited", "is credited", "credited with",
+        "received towards", "credit of rs"
     )
 
-    private val billPaymentKeywords = listOf(
-        "payment received", "thank you for your payment", "bill paid", "bill payment"
+    /**
+     * Bank marketing: loan/EMI offers, "limit is ready", statements, minimum-due
+     * reminders and standing-instruction activations. All quote real rupee figures,
+     * usually a limit or an *up to* amount, but no money moved.
+     */
+    private val advertKeywords = listOf(
+        "loan on card", "loan amount", "loan of", "personal loan",
+        "instant discount", "assured", "exchange bonus", "festive", "offer",
+        "apply now", "cashback", "smartemi", "convert today", "convert your",
+        "consent here", "require consent", "is ready",
+        "min. trxn", "min trxn", "minimum transaction", "up to rs", "save up to",
+        "discount", "interest rate", "lowest rate", "lowest interest",
+        "bill generated", "statement is sent", "statement for", "statement of",
+        "minimum due", "total outstanding", "amount due", "standing instruction",
+        "has been activated", "maximum amount"
     )
 
     private val intentKeywords = listOf(
         "will be debited", "scheduled", "due on", "requested", "declined",
         "failed", "unsuccessful", "cancelled", "canceled", "otp",
-        "one time password", "promo", "limit"
+        "one time password", "promo", "over limit", "exceeds the limit"
     )
 
     private val categoryRules: List<Pair<SpendCategory, List<String>>> = listOf(
@@ -87,6 +109,8 @@ object TransactionParser {
     )
 
     private val vpaRegex = Regex("""(?i)vpa\s*:?\s*(\S+)""")
+    /** India UPI merchant tags: "… X3757 @UPI_PAWAN SWEETS 25-11-2026". */
+    private val upiMerchantRegex = Regex("""@UPI[_-]([A-Za-z0-9 .&'/-]{2,30})""")
     private val atMerchantRegex = Regex("""(?i)\bat\s+([A-Za-z0-9 &'./-]{2,40})""")
     private val toMerchantRegex = Regex("""(?i)\bto\s+([A-Za-z0-9 &'./-]{2,40})""")
 
@@ -96,59 +120,79 @@ object TransactionParser {
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"
     )
 
+    /**
+     * India DLT header shape: `AX-HDFCBN-S` (service), `AX-HDFCBN-P` (promotional),
+     * `AX-HDFCBN-T` (transactional). A trailing `P` is marketing, never a transaction.
+     */
+    fun isPromotionalSender(sender: String): Boolean {
+        val parts = sender.trim().uppercase(Locale.ROOT).split('-')
+        return parts.size >= 2 && parts.last() == "P"
+    }
+
     fun parse(
         sender: String,
         body: String,
         receivedAt: Instant,
         zone: ZoneId = ZoneId.systemDefault()
     ): Spend? {
+        // 0. Marketing senders never move money.
+        if (isPromotionalSender(sender)) return null
+
         // 1. Normalise.
         val text = body.replace('\u00A0', ' ').replace('\u200B', ' ').trim()
         if (text.isEmpty()) return null
         val lower = text.lowercase(Locale.ROOT)
 
-        // 4. Direction — ambiguous (both keyword sets) is a refusal, not a guess.
+        // 2. Notices: intents, failures, adverts, statements, limit/loan offers.
+        if (intentKeywords.any { lower.contains(it) }) return null
+        if (advertKeywords.any { lower.contains(it) }) return null
+
+        // 3. Direction. A debit verb means money left; a refund word without one means
+        //    money came back. Rails ("via UPI", "to your card") decide nothing.
+        val hasDebitVerb = debitVerbs.any { lower.contains(it) }
         val isRefund = refundKeywords.any { lower.contains(it) }
-        val isSpend = spendKeywords.any { lower.contains(it) }
         val kind = when {
-            isRefund && !isSpend -> TxnKind.REFUND
-            isSpend && !isRefund -> TxnKind.SPEND
+            hasDebitVerb && !isRefund -> TxnKind.SPEND
+            isRefund -> TxnKind.REFUND
             else -> return null
         }
+        // A debit described together with an inflow phrase is a transfer, not a spend.
+        if (kind == TxnKind.SPEND && inflowKeywords.any { lower.contains(it) }) return null
 
-        // 5. Intent, failure and — for outflows only — income and bill payments.
-        //    A refund legitimately says "credited to your a/c", so it skips those.
-        if (intentKeywords.any { lower.contains(it) }) return null
-        if (kind == TxnKind.SPEND) {
-            if (incomeKeywords.any { lower.contains(it) }) return null
-            if (billPaymentKeywords.any { lower.contains(it) }) return null
-        }
-
-        // 2 + 3. All amount tokens, dropping balance figures.
+        // 4. Amount tokens, dropping balance/limit/due figures.
         val tokens = currency.findAll(text).mapNotNull { m ->
-            val from = (m.range.first - 30).coerceAtLeast(0)
-            val prefix = text.substring(from, m.range.first).lowercase(Locale.ROOT)
+            val start = m.range.first
+            val prefix = text.substring((start - 40).coerceAtLeast(0), start).lowercase(Locale.ROOT)
             if (balanceTokens.any { prefix.contains(it) }) return@mapNotNull null
             val minor = toMinor(m.groupValues[1].replace(",", "")) ?: return@mapNotNull null
             if (minor <= 0L) return@mapNotNull null
-            minor to m.range.first
+            minor to start
         }.toList()
         if (tokens.isEmpty()) return null
 
-        // 6. Nearest token to the direction keyword; a tie means we cannot tell.
-        val anchor = (if (kind == TxnKind.SPEND) spendKeywords else refundKeywords)
-            .mapNotNull { k -> lower.indexOf(k).takeIf { it >= 0 } }
-            .minOrNull() ?: 0
-        val ranked = tokens.sortedBy { kotlin.math.abs(it.second - anchor) }
-        if (ranked.size > 1 &&
-            kotlin.math.abs(ranked[0].second - anchor) == kotlin.math.abs(ranked[1].second - anchor)
-        ) return null
+        // 5. The amount must have the direction word next to it; nearest one wins, and a
+        //    tie means we cannot tell which figure moved.
+        val ranked = if (kind == TxnKind.SPEND) {
+            val scored = tokens.mapNotNull { t ->
+                nearestDebitVerb(lower, t.second)?.let { d -> Triple(t.first, d, t.second) }
+            }
+            if (scored.isEmpty()) return null
+            scored.sortedWith(compareBy({ it.second }, { it.third }))
+        } else {
+            val anchor = refundKeywords
+                .mapNotNull { k -> lower.indexOf(k).takeIf { it >= 0 } }
+                .minOrNull() ?: 0
+            tokens
+                .map { Triple(it.first, kotlin.math.abs(it.second - anchor), it.second) }
+                .sortedWith(compareBy({ it.second }, { it.third }))
+        }
+        if (ranked.size > 1 && ranked[0].second == ranked[1].second) return null
         val amountMinor = ranked.first().first
 
-        // 7. Date from the body, else the SMS timestamp (not today).
+        // 6. Date from the body, else the SMS timestamp (not today).
         val occurredOn = parseDate(text) ?: receivedAt.atZone(zone).toLocalDate()
 
-        // 8 + 9. Merchant, then category.
+        // 7. Merchant, then category.
         val merchant = extractMerchant(text)
         return Spend(
             amountMinor = amountMinor,
@@ -157,6 +201,22 @@ object TransactionParser {
             merchant = merchant,
             category = categorize(lower, merchant)
         )
+    }
+
+    /** Distance in characters to the closest debit verb within a short window, else null. */
+    private fun nearestDebitVerb(lower: String, amountStart: Int): Int? {
+        val from = (amountStart - 60).coerceAtLeast(0)
+        val to = (amountStart + 60).coerceAtMost(lower.length)
+        var best: Int? = null
+        for (verb in debitVerbs) {
+            var idx = lower.indexOf(verb, from)
+            while (idx in from until to) {
+                val distance = kotlin.math.abs(idx - amountStart)
+                if (best == null || distance < best) best = distance
+                idx = lower.indexOf(verb, idx + 1)
+            }
+        }
+        return best
     }
 
     private fun toMinor(raw: String): Long? {
@@ -200,6 +260,7 @@ object TransactionParser {
 
     private fun extractMerchant(text: String): String? {
         vpaRegex.find(text)?.groupValues?.get(1)?.let { return clean(it) }
+        upiMerchantRegex.find(text)?.groupValues?.get(1)?.let { return clean(it) }
         atMerchantRegex.find(text)?.groupValues?.get(1)?.let { return clean(it) }
         toMerchantRegex.find(text)?.groupValues?.get(1)?.let { return clean(it) }
         return null

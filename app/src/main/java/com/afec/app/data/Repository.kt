@@ -1,10 +1,20 @@
 package com.afec.app.data
 
 import android.content.Context
+import com.afec.app.domain.AppAlerts
+import com.afec.app.domain.FinishedItems
 import com.afec.app.domain.SmsParser
+import com.afec.app.domain.DaySummary
+import com.afec.app.domain.MonthSummary
 import com.afec.app.domain.MonthlySpend
 import com.afec.app.domain.MonthlyTotal
+import com.afec.app.domain.OrderParser
+import com.afec.app.domain.OrderStatus
+import com.afec.app.domain.ParsedOrder
+import com.afec.app.domain.Spend
+import com.afec.app.domain.SpendCategory
 import com.afec.app.domain.TransactionParser
+import com.afec.app.domain.TxnKind
 import com.afec.app.notifications.AlarmScheduler
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -24,6 +34,9 @@ class AfecRepository(context: Context) {
     private val db = AFECDatabase.getInstance(appContext)
     private val instruments = db.instrumentDao()
     private val sms = db.smsDao()
+    private val spends = db.spendDao()
+    private val orders = db.orderDao()
+    private val alerts = db.appAlertDao()
     private val prefs = db.preferenceDao()
     private val patterns = db.patternDao()
     private val scheduler = AlarmScheduler(appContext)
@@ -31,6 +44,55 @@ class AfecRepository(context: Context) {
     fun observeInstruments(): Flow<List<TrackedInstrument>> = instruments.observeAll()
     fun observeInstrument(id: String): Flow<TrackedInstrument?> = instruments.observeById(id)
     fun observeQueue(): Flow<List<SmsMessage>> = sms.observePending()
+    fun observeOrders(): Flow<List<OrderRecord>> = orders.observeAll()
+    fun observeWatchedApps(): Flow<List<WatchedApp>> = alerts.observeWatched()
+    fun observeAppNotifications(): Flow<List<AppNotificationRecord>> =
+        alerts.observeNotifications()
+
+    /** Alerts tab: follow or unfollow one app. Unfollowing keeps the feed rows it produced. */
+    suspend fun setAppWatched(packageName: String, label: String, watched: Boolean) =
+        withContext(Dispatchers.IO) {
+            if (watched) alerts.addWatched(WatchedApp(packageName, label))
+            else alerts.removeWatched(packageName)
+        }
+
+    suspend fun clearAppNotifications() = withContext(Dispatchers.IO) {
+        alerts.clearNotifications()
+    }
+
+    /**
+     * Called by the notification listener for every post. The watch list is checked here,
+     * not in the service, so an app that is not followed never reaches the database.
+     */
+    suspend fun recordAppNotification(
+        packageName: String,
+        appLabel: String,
+        title: String?,
+        text: String?,
+        postedAtEpoch: Long
+    ) = withContext(Dispatchers.IO) {
+        if (alerts.watchedCount(packageName) == 0) return@withContext
+        val cleanTitle = AppAlerts.clean(title) ?: AppAlerts.clean(appLabel) ?: packageName
+        val cleanText = AppAlerts.clean(text)
+        if (alerts.duplicatesSince(
+                packageName = packageName,
+                title = cleanTitle,
+                text = cleanText,
+                since = postedAtEpoch - AppAlerts.DUPLICATE_WINDOW_MS
+            ) > 0
+        ) return@withContext
+        alerts.insertNotification(
+            AppNotificationRecord(
+                id = AppAlerts.dedupeKey(packageName, postedAtEpoch, cleanTitle, cleanText),
+                packageName = packageName,
+                appLabel = appLabel,
+                title = cleanTitle,
+                text = cleanText,
+                postedAtEpoch = postedAtEpoch
+            )
+        )
+        alerts.trimTo(AppAlerts.FEED_LIMIT)
+    }
     fun observePreferences(): Flow<NotificationPreference> =
         prefs.observe().map { it ?: NotificationPreference() }
 
@@ -81,6 +143,11 @@ class AfecRepository(context: Context) {
                 SmsUserAction.PENDING else SmsUserAction.APPROVED
         )
         sms.insert(msg)
+        // Spend ledger is written here, once per message. The Expenses tab then reads
+        // stored amounts and dates and never re-parses SMS text on open.
+        msg.toSpendRecord()?.let { spends.insertAll(listOf(it)) }
+        // Orders tab: one row per order, merged across shipped/delivered notices.
+        msg.toOrderRecord()?.let { upsertOrder(it) }
 
         return when (outcome.route) {
             SmsParser.Route.AUTO_ADD -> {
@@ -225,31 +292,150 @@ class AfecRepository(context: Context) {
     }
 
     /**
-     * Spend overview (money out only) for one month, recomputed from stored SMS.
-     * No persisted table: the current month always sits inside the 30-day retention.
+     * Spend overview (money out only) for one month, aggregated from the spend ledger.
      */
-    suspend fun getSpendForMonth(month: YearMonth): MonthlyTotal = withContext(Dispatchers.IO) {
-        val zone = java.time.ZoneId.systemDefault()
-        val from = month.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
-        val nextMonth = month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
-        val spends = sms.since(from)
-            .filter { it.receivedAtEpoch < nextMonth }
-            .mapNotNull { row ->
-                TransactionParser.parse(
-                    sender = row.sender,
-                    body = row.rawBody,
-                    receivedAt = java.time.Instant.ofEpochMilli(row.receivedAtEpoch),
-                    zone = zone
-                )
-            }
-        MonthlySpend.summarize(spends, month)
+    /** User action: the order arrived, even though no SMS said so (or said nothing usable). */
+    suspend fun markOrderDelivered(order: OrderRecord) {
+        orders.update(
+            order.copy(
+                status = OrderStatus.DELIVERED.name,
+                deliveredAtEpoch = System.currentTimeMillis()
+            )
+        )
     }
 
-    /** §11/§12 maintenance: purge raw SMS > 30d and archived items > 30d. */
+    /** Backfill the Orders table once for databases written before the tab existed. */
+    suspend fun ensureOrderLedger() = withContext(Dispatchers.IO) {
+        if (orders.count() > 0) return@withContext
+        rebuildOrderLedger()
+    }
+
+    /**
+     * Explicit user-requested rescan: re-derive orders from stored SMS. Existing rows are
+     * merged, never replaced, so a manual "delivered" mark survives a rescan.
+     */
+    suspend fun rebuildOrderLedger() = withContext(Dispatchers.IO) {
+        sms.since(0L).forEach { row -> row.toOrderRecord()?.let { upsertOrder(it) } }
+    }
+
+    /**
+     * Merge-aware insert: a later "delivered" SMS for the same order id / AWB advances the
+     * existing row; a manual delivery mark is never cleared.
+     */
+    private suspend fun upsertOrder(candidate: OrderRecord) {
+        // Past the history window: never re-create a purged row, not even on a rescan.
+        val deliveredAt = candidate.deliveredAtEpoch
+        if (deliveredAt != null &&
+            FinishedItems.isBeyondRetention(deliveredAt, System.currentTimeMillis())
+        ) return
+        val all = orders.getAll()
+        val existing = all.firstOrNull { it.id == candidate.id }
+            ?: candidate.orderNumber?.let { n -> all.firstOrNull { it.orderNumber == n } }
+            ?: candidate.awb?.let { a -> all.firstOrNull { it.awb == a } }
+        if (existing == null) {
+            orders.insert(candidate)
+            return
+        }
+        val delivered = existing.deliveredAtEpoch != null || candidate.deliveredAtEpoch != null
+        val candidateRank = runCatching { OrderStatus.valueOf(candidate.status).rank }
+            .getOrDefault(OrderStatus.PLACED.rank)
+        val existingRank = runCatching { OrderStatus.valueOf(existing.status).rank }
+            .getOrDefault(OrderStatus.PLACED.rank)
+        orders.update(
+            existing.copy(
+                merchant = candidate.merchant.ifBlank { existing.merchant },
+                itemSummary = candidate.itemSummary ?: existing.itemSummary,
+                amountMinor = candidate.amountMinor ?: existing.amountMinor,
+                orderNumber = candidate.orderNumber ?: existing.orderNumber,
+                awb = candidate.awb ?: existing.awb,
+                trackingUrl = candidate.trackingUrl ?: existing.trackingUrl,
+                expectedDeliveryEpoch =
+                    candidate.expectedDeliveryEpoch ?: existing.expectedDeliveryEpoch,
+                status = if (delivered) OrderStatus.DELIVERED.name
+                else candidate.status.takeIf { candidateRank > existingRank } ?: existing.status,
+                deliveredAtEpoch = existing.deliveredAtEpoch ?: candidate.deliveredAtEpoch,
+                orderedAtEpoch = minOf(existing.orderedAtEpoch, candidate.orderedAtEpoch)
+            )
+        )
+    }
+
+    private fun SmsMessage.toOrderRecord(): OrderRecord? {
+        val zone = java.time.ZoneId.systemDefault()
+        val receivedDate = java.time.Instant.ofEpochMilli(receivedAtEpoch).atZone(zone).toLocalDate()
+        val parsed = OrderParser.parse(sender, rawBody, receivedDate) ?: return null
+        return OrderRecord(
+            id = orderKey(parsed, receivedAtEpoch),
+            merchant = parsed.merchant,
+            itemSummary = parsed.itemSummary,
+            amountMinor = parsed.amountMinor,
+            orderNumber = parsed.orderNumber,
+            awb = parsed.awb,
+            trackingUrl = parsed.trackingUrl,
+            status = parsed.status.name,
+            orderedAtEpoch = receivedAtEpoch,
+            expectedDeliveryEpoch = OrderParser.expectedDeliveryEpoch(parsed, zone),
+            deliveredAtEpoch =
+                if (parsed.status == OrderStatus.DELIVERED) receivedAtEpoch else null,
+            sender = sender
+        )
+    }
+
+    private fun orderKey(parsed: ParsedOrder, receivedAtEpoch: Long): String =
+        parsed.awb?.let { "awb:$it" }
+            ?: parsed.orderNumber?.let { "ord:$it" }
+            ?: "m:${parsed.merchant.lowercase(java.util.Locale.ROOT)}|$receivedAtEpoch"
+
+    suspend fun getSpendForMonth(month: YearMonth): MonthlyTotal = withContext(Dispatchers.IO) {
+        ensureSpendLedger()
+        MonthlySpend.summarize(ledgerSpends(), month)
+    }
+
+    /** Ledger rows as domain objects. No SMS parsing happens here. */
+    private suspend fun ledgerSpends(): List<Spend> = spends.getAll().map { it.toSpend() }
+
+    /**
+     * One-time backfill for databases written before the ledger existed: build it from the
+     * stored SMS once, then leave it alone. Later opens read the ledger only.
+     */
+    private suspend fun ensureSpendLedger() {
+        if (spends.count() > 0) return
+        val rows = sms.since(0L)
+        if (rows.isEmpty()) return
+        spends.insertAll(rows.mapNotNull { it.toSpendRecord() })
+    }
+
+    /** Explicit user-requested rescan: rebuild the ledger from stored SMS. */
+    suspend fun rebuildSpendLedger() = withContext(Dispatchers.IO) {
+        spends.clearAll()
+        spends.insertAll(sms.since(0L).mapNotNull { it.toSpendRecord() })
+    }
+
+    /** Month list: gross spend per month, newest first (refunds not netted). */
+    suspend fun getSpendMonths(): List<MonthSummary> = withContext(Dispatchers.IO) {
+        ensureSpendLedger()
+        MonthlySpend.summarizeMonths(ledgerSpends())
+    }
+
+    /** Day list for one month, newest day first; refunds are skipped by design. */
+    suspend fun getSpendDays(month: YearMonth): List<DaySummary> = withContext(Dispatchers.IO) {
+        ensureSpendLedger()
+        MonthlySpend.summarizeDays(ledgerSpends(), month)
+    }
+
+    /**
+     * §11 maintenance. Only archived instruments expire after their 30-day window:
+     * stored SMS and the spend ledger are never deleted by the app, because the SMS
+     * inbox is the user's and the ledger is what the overview reports.
+     */
     suspend fun runPurge() {
-        val cutoff = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000
-        sms.purgeOlderThan(cutoff)
-        instruments.purgeArchivedBefore(cutoff)
+        val now = System.currentTimeMillis()
+        instruments.purgeArchivedBefore(now - 30L * 24 * 60 * 60 * 1000)
+        // Finished rows are hidden by the views after 10 days but stay queryable for the
+        // history window; only then are they deleted. Deleting earlier would let the SMS
+        // rescan rebuild them anyway.
+        val finishedCutoff = FinishedItems.purgeCutoff(now)
+        instruments.purgeCompletedBefore(finishedCutoff)
+        orders.purgeDeliveredBefore(finishedCutoff)
     }
 
     /** §11 explicit data deletion ("Reset Local Data"). */
@@ -257,6 +443,10 @@ class AfecRepository(context: Context) {
         instruments.getAll().forEach { scheduler.cancelFor(it) }
         instruments.clearAll()
         sms.clearAll()
+        spends.clearAll()
+        orders.clearAll()
+        alerts.clearNotifications()
+        alerts.clearWatched()
         prefs.clearAll()
     }
 
@@ -270,6 +460,41 @@ class AfecRepository(context: Context) {
         return java.time.Instant.ofEpochMilli(epoch).atZone(z).toLocalDate()
             .plusYears(1).atStartOfDay(z).toInstant().toEpochMilli()
     }
+
+    /** Deterministic id so re-scanning the same message never creates a second row. */
+    private fun spendRecordId(sender: String, epoch: Long, body: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$sender|$epoch|$body".toByteArray())
+        return digest.joinToString("") { "%02x".format(it) }.take(40)
+    }
+
+    private fun SmsMessage.toSpendRecord(): SpendRecord? {
+        val spend = TransactionParser.parse(
+            sender = sender,
+            body = rawBody,
+            receivedAt = java.time.Instant.ofEpochMilli(receivedAtEpoch),
+            zone = java.time.ZoneId.systemDefault()
+        ) ?: return null
+        return SpendRecord(
+            id = spendRecordId(sender, receivedAtEpoch, rawBody),
+            sender = sender,
+            receivedAtEpoch = receivedAtEpoch,
+            occurredOnEpochDay = spend.occurredOn.toEpochDay(),
+            amountMinor = spend.amountMinor,
+            kind = spend.kind.name,
+            merchant = spend.merchant,
+            category = spend.category.name
+        )
+    }
+
+    private fun SpendRecord.toSpend(): Spend = Spend(
+        amountMinor = amountMinor,
+        kind = runCatching { TxnKind.valueOf(kind) }.getOrDefault(TxnKind.SPEND),
+        occurredOn = LocalDate.ofEpochDay(occurredOnEpochDay),
+        merchant = merchant,
+        category = runCatching { SpendCategory.valueOf(category) }
+            .getOrDefault(SpendCategory.OTHER)
+    )
 
     sealed interface IngestResult {
         data class AutoAdded(val item: TrackedInstrument) : IngestResult
